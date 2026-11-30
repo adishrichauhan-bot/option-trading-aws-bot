@@ -754,8 +754,6 @@ class BreakoutTrader:
 
     def _risk_entry_cap(self) -> float:
         _, high = self.trade_call.trigger_range
-        if not getattr(self.executor, "live", False):
-            return self._entry_tick(high)
         rr = Decimal(str(self.entry_min_rr))
         cap = min(Decimal(str(high)), (Decimal(str(self.trade_call.targets[0])) +
                   rr * Decimal(str(self.active_stoploss))) / (1 + rr))
@@ -835,8 +833,7 @@ class BreakoutTrader:
             self.entered = True
             self.remaining_quantity = self.quantity
             self.entry_fill_price = limit
-        rr_label = f"{self.entry_min_rr:g}" if live else "disabled (simulation)"
-        print(f"RANGE ENTRY: ask={ask:g} limit={limit:g} ceiling={self.entry_cap:g} min_RR={rr_label}", flush=True)
+        print(f"RANGE ENTRY: ask={ask:g} limit={limit:g} ceiling={self.entry_cap:g} min_RR={self.entry_min_rr:g}", flush=True)
         return [OrderAction(reason, self.quantity, 1, limit)]
 
     def _size_entry(self, price: float) -> None:

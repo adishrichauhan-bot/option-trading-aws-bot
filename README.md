@@ -77,9 +77,7 @@ business rules. Offline simulations must be distinguished from broker execution.
 - BUY ABOVE uses an observed crossing; the first observation above a threshold is
   insufficient. Buying ranges use an eligible executable ask and a calculated
   ceiling, rather than an upper-bound breakout. The default minimum reward/risk
-  parameter is 1.5 for broker execution. Offline/paper entries use the range high
-  as their ceiling without a minimum reward/risk filter. The current range
-  opportunity timeout is 60 seconds; quote-age
+  parameter is 1.5. The current range opportunity timeout is 60 seconds; quote-age
   protection is separate. Removed timeout changes remain outside this baseline.
 - Lot size comes from the exact contract. Current sizing budget is the lower of
   95% of the available balance and available balance minus reserve. Floor whole-lot
