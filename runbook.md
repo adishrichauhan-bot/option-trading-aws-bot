@@ -1,8 +1,6 @@
 ﻿
 ssh -i "C:\Users\prabh\Downloads\aws-asus-option-trad-pem.pem" ec2-user@16.178.185.148
-cd ~/option-trading-aws-bot
-source .venv/bin/activate
-tmux new-session -A -s trader
+cd ~/option-trading-aws-bot source .venv/bin/activate tmux new-session -A -s trader
 python auth.py
 python live_trading.py
 ctrl + b

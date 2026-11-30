@@ -312,6 +312,20 @@ class RangeEntryTests(unittest.TestCase):
         self.assertTrue(trader.entered)
         self.assertEqual(trader.order_history[0].response['order']['limitPrice'], 104)
 
+    def test_paper_entry_accepts_reward_risk_below_minimum(self):
+        trader = BreakoutTrader(self.call, 'MOCK:TEST', 100, 10, FyersOrderExecutor(None))
+        trader.on_price(110)  # Reward 20 / risk 20 = 1:1.
+        self.assertTrue(trader.entered)
+        self.assertEqual(trader.order_history[0].response['order']['limitPrice'], 110)
+        self.client.place_order.assert_not_called()
+
+    def test_paper_entry_still_waits_above_range_high(self):
+        trader = BreakoutTrader(self.call, 'MOCK:TEST', 100, 10, FyersOrderExecutor(None))
+        trader.on_price(111)
+        self.assertFalse(trader.entered)
+        trader.on_price(110)
+        self.assertTrue(trader.entered)
+
 
 if __name__ == '__main__':
     unittest.main()
