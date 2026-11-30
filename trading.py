@@ -531,7 +531,7 @@ class BreakoutTrader:
         self.trailing_percent = float(os.getenv("FYERS_TRAILING_PERCENT", "3")) / 100
         self.trailing_atr_multiple = float(os.getenv("FYERS_TRAILING_ATR_MULTIPLE", "2"))
         self.price_tick = float(os.getenv("FYERS_PRICE_TICK", "0.05"))
-        self.entry_min_rr = float(os.getenv("FYERS_ENTRY_MIN_RR", "1.5"))
+        self.entry_min_rr = float(os.getenv("FYERS_ENTRY_MIN_RR", "1.0"))
         self.entry_ttl = float(os.getenv("FYERS_ENTRY_TTL_SECONDS", "60"))
         self.entry_quote_age = float(os.getenv("FYERS_ENTRY_MAX_QUOTE_AGE_SECONDS", "5"))
         if not all(math.isfinite(value) and value > 0 for value in (
