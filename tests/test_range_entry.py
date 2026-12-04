@@ -140,14 +140,17 @@ class RangeEntryTests(unittest.TestCase):
         self.assertEqual(self.client.depth.call_count, 2)
         self.client.place_order.assert_not_called()
 
-    def test_sizing_crossing_opportunity_deadline_prevents_dispatch(self):
+    def test_slow_sizing_still_requires_a_fresh_tick_without_closing_signal(self):
         def size(price):
             self.now = 161
             return 100
         self.trader.entry_sizer = size
         self.tick(104)
         self.client.place_order.assert_not_called()
-        self.assertTrue(self.trader.closed)
+        self.assertFalse(self.trader.closed)
+        self.trader.entry_sizer = None
+        self.tick(104)
+        self.client.place_order.assert_called_once()
 
     def test_ask_increase_within_cap_still_cannot_overrun_sized_limit(self):
         sized_prices = []
@@ -182,29 +185,29 @@ class RangeEntryTests(unittest.TestCase):
         self.assertEqual(self.client.place_order.call_count, 1)
         self.client.modify_order.assert_not_called()
 
-    def test_waiting_opportunity_expires_without_a_tick(self):
-        self.now = 161
+    def test_waiting_opportunity_remains_open_without_a_tick(self):
+        self.now = 3700
         self.trader.poll_orders()
-        self.assertTrue(self.trader.closed)
+        self.assertFalse(self.trader.closed)
         self.client.place_order.assert_not_called()
+        self.tick(104)
+        self.client.place_order.assert_called_once()
 
-    def test_amending_range_does_not_restart_the_entry_expiry_clock(self):
+    def test_amended_range_can_enter_after_old_timeout(self):
         self.now = 150
         self.trader.modify_entry(trigger_range=(101, 110))
         self.now = 161
         self.tick(104)
-        self.client.place_order.assert_not_called()
-        self.assertTrue(self.trader.closed)
+        self.client.place_order.assert_called_once()
+        self.assertFalse(self.trader.closed)
 
-    def test_pending_entry_expires_and_waits_for_confirmed_cancellation(self):
+    def test_pending_entry_remains_open_after_old_timeout_with_fresh_ticks(self):
         self.tick(104)
         self.now = 161
+        self.tick(104)
         self.trader.poll_orders()
-        self.client.cancel_order.assert_called_once_with(data={'id': 'O1'})
+        self.client.cancel_order.assert_not_called()
         self.assertFalse(self.trader.closed)
-        self.rows['O1'] = {'id': 'O1', 'status': 1, 'filledQty': 0}
-        self.trader.poll_orders()
-        self.assertTrue(self.trader.closed)
         self.assertEqual(self.client.place_order.call_count, 1)
 
     def test_stale_market_ticks_cancel_unfilled_entry(self):
@@ -213,7 +216,7 @@ class RangeEntryTests(unittest.TestCase):
         self.trader.poll_orders()
         self.client.cancel_order.assert_called_once_with(data={'id': 'O1'})
 
-    def test_expiry_retains_confirmed_partial_position_for_management(self):
+    def test_stale_feed_retains_confirmed_partial_position_for_management(self):
         self.tick(104)
         self.rows['O1'] = {'id': 'O1', 'status': 6, 'filledQty': 40}
         self.now = 161
@@ -226,7 +229,7 @@ class RangeEntryTests(unittest.TestCase):
         self.assertFalse(self.trader.closed)
         self.assertEqual(self.client.place_order.call_count, 1)
 
-    def test_confirmed_full_fill_wins_over_expiry_and_stale_tick_cancellation(self):
+    def test_confirmed_full_fill_wins_over_stale_tick_cancellation(self):
         self.tick(104)
         self.rows['O1'] = {'id': 'O1', 'status': 2, 'filledQty': 100}
         self.now = 161

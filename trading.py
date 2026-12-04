@@ -244,7 +244,7 @@ class FyersOrderExecutor:
                 return None
             return min(asks)
         except Exception:
-            # Read-only failure: remain unentered until a fresh quote or expiry.
+            # Read-only failure: remain unentered until a fresh quote.
             return None
 
     def _place_order(self, order: dict[str, Any], reason: str) -> Any:
@@ -532,12 +532,10 @@ class BreakoutTrader:
         self.trailing_atr_multiple = float(os.getenv("FYERS_TRAILING_ATR_MULTIPLE", "2"))
         self.price_tick = float(os.getenv("FYERS_PRICE_TICK", "0.05"))
         self.entry_min_rr = float(os.getenv("FYERS_ENTRY_MIN_RR", "1.0"))
-        self.entry_ttl = float(os.getenv("FYERS_ENTRY_TTL_SECONDS", "60"))
         self.entry_quote_age = float(os.getenv("FYERS_ENTRY_MAX_QUOTE_AGE_SECONDS", "5"))
         if not all(math.isfinite(value) and value > 0 for value in (
-                self.entry_min_rr, self.entry_ttl, self.entry_quote_age)):
+                self.entry_min_rr, self.entry_quote_age)):
             raise ValueError("Range entry settings must be positive and finite")
-        self.entry_deadline = time.monotonic() + self.entry_ttl
         self.entry_cap: float | None = None
         self.entry_stop_reason: str | None = None
         self._range_next_quote_at = 0.0
@@ -764,14 +762,12 @@ class BreakoutTrader:
             return
         order = self.entry_order
         if self.entered and order is None:
-            return  # Expiry concerns entry only; keep managing confirmed exposure.
+            return  # Keep managing confirmed exposure.
         self.entry_cap = self._risk_entry_cap()
         now = time.monotonic()
         price = self.last_quote_price
         reason = self.entry_stop_reason
-        if now >= self.entry_deadline:
-            reason = "range entry opportunity expired"
-        elif price is not None and price <= self.active_stoploss:
+        if price is not None and price <= self.active_stoploss:
             reason = "stop-loss reached before entry completed"
             if self.entered or order is not None:
                 self.exit_requested = f"stoploss_{self.active_stoploss:g} crossed"
