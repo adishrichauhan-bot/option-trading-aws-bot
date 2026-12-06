@@ -30,10 +30,37 @@ def positive_integer(value: Any, label: str) -> int:
     return int(parsed)
 
 
+# Exchange quantity freeze limit: the maximum quantity allowed in ONE order.
+# An order above it is rejected by the exchange.
+#   SENSEX     1000 units = 50 lots x 20
+#   NIFTY      1755 units = 27 lots x 65
+#   BANKNIFTY   600 units = 20 lots x 30
+# Keyed by the symbol master's exact underlying (underSym), so FINNIFTY,
+# MIDCPNIFTY, NIFTYNXT50 etc. never match NIFTY.
+FREEZE_QUANTITY_LIMITS = {"SENSEX": 1000, "NIFTY": 1755, "BANKNIFTY": 600}
+
+
 @dataclass(frozen=True)
 class ContractSpec:
     symbol: str
     lot_size: int
+    freeze_quantity: int | None = None
+
+
+def _optional_positive_integer(value: Any) -> int | None:
+    try:
+        return positive_integer(value, "quantity freeze")
+    except SizingError:
+        return None
+
+
+def freeze_quantity_limit(record: dict[str, Any]) -> int | None:
+    """Smallest of the configured index limit and the symbol master's qtyFreeze."""
+    underlying = str(record.get("underSym") or record.get("exSymbol") or "").strip().upper()
+    limits = [limit for limit in (FREEZE_QUANTITY_LIMITS.get(underlying),
+                                  _optional_positive_integer(record.get("qtyFreeze")))
+              if limit is not None]
+    return min(limits) if limits else None
 
 
 def contract_spec(symbol: str) -> ContractSpec:
@@ -52,7 +79,11 @@ def contract_spec(symbol: str) -> ContractSpec:
         raise SizingError(f"Conflicting symbol-master metadata for {symbol}")
     if str(record.get("tradeStatus", "1")) != "1":
         raise SizingError(f"Contract {symbol} is inactive")
-    return ContractSpec(symbol, positive_integer(record.get("minLotSize"), "contract minLotSize"))
+    lot_size = positive_integer(record.get("minLotSize"), "contract minLotSize")
+    freeze = freeze_quantity_limit(record)
+    if freeze is not None and freeze < lot_size:
+        raise SizingError(f"Quantity freeze limit {freeze} for {symbol} is below one lot of {lot_size}")
+    return ContractSpec(symbol, lot_size, freeze)
 
 
 def available_balance(response: Any, symbol: str) -> Decimal:
@@ -98,6 +129,10 @@ class FundsSizer:
             raise SizingError("Sizing rounding must be floor or ceil")
         self.client, self.spec, self.rounding = client, spec, rounding
         self.max_quantity = positive_integer(os.getenv("FYERS_MAX_QUANTITY", "10000"), "FYERS_MAX_QUANTITY")
+        # A single entry order may never exceed the exchange freeze limit. Every exit
+        # is a part of the confirmed entry, so exits stay within the limit too.
+        if spec.freeze_quantity is not None:
+            self.max_quantity = min(self.max_quantity, spec.freeze_quantity)
         self.reserve = number(os.getenv("FYERS_FUNDS_RESERVE", "0"), "FYERS_FUNDS_RESERVE")
         self.last_result: dict[str, Any] | None = None
 
@@ -110,6 +145,7 @@ class FundsSizer:
         self.last_result = {
             "symbol": self.spec.symbol, "available_funds": str(funds), "reserve": str(self.reserve),
             "entry_price": entry_price, "lot_size": self.spec.lot_size,
+            "freeze_quantity": self.spec.freeze_quantity, "max_quantity": self.max_quantity,
             "rounding": self.rounding,
         }
         try:
@@ -120,6 +156,15 @@ class FundsSizer:
             self.last_result.update(status="SKIPPED", reason=str(exc))
             print("ENTRY SIZING SKIPPED: " + json.dumps(self.last_result), flush=True)
             raise
+        try:  # Diagnostic only; must never block a valid, already-capped entry.
+            uncapped = calculate_quantity(funds, entry_price, self.spec.lot_size, max_quantity=10**9,
+                                          reserve=self.reserve, rounding="floor")
+        except SizingError:
+            uncapped = quantity
+        if uncapped > quantity:
+            self.last_result.update(capped_from=uncapped)
+            print(f"ENTRY QUANTITY CAPPED: funds allow {uncapped}, but one order is limited to "
+                  f"{self.max_quantity} (freeze/max quantity).", flush=True)
         self.last_result.update(lots=quantity // self.spec.lot_size, quantity=quantity,
                                 estimated_premium=str(Decimal(str(entry_price)) * quantity), status="SIZED")
         print("ENTRY SIZING: " + json.dumps(self.last_result), flush=True)

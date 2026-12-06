@@ -83,6 +83,83 @@ class FundsAndMetadataTests(unittest.TestCase):
                         contract_spec("NSE:TEST")
 
 
+class FreezeQuantityTests(unittest.TestCase):
+    MASTER = {
+        "BSE:SENSEX26D1071400CE": {"underSym": "SENSEX", "minLotSize": 20, "qtyFreeze": "1000", "tradeStatus": 1},
+        "NSE:NIFTY26D0831100CE": {"underSym": "NIFTY", "minLotSize": 65, "qtyFreeze": "1755", "tradeStatus": 1},
+        "NSE:BANKNIFTY26DEC69400CE": {"underSym": "BANKNIFTY", "minLotSize": 30, "qtyFreeze": "600", "tradeStatus": 1},
+        # Configured limit wins even if the master omits qtyFreeze.
+        "NSE:NIFTYNOFREEZE": {"underSym": "NIFTY", "minLotSize": 65, "tradeStatus": 1},
+        # Lookalike underlyings never inherit NIFTY's limit.
+        "NSE:FINNIFTYX": {"underSym": "FINNIFTY", "minLotSize": 60, "tradeStatus": 1},
+    }
+
+    def spec(self, symbol):
+        with patch("trading._load_symbol_master", return_value=self.MASTER):
+            return contract_spec(symbol)
+
+    def test_index_freeze_limits(self):
+        for symbol, lot, freeze in (("BSE:SENSEX26D1071400CE", 20, 1000),
+                                    ("NSE:NIFTY26D0831100CE", 65, 1755),
+                                    ("NSE:BANKNIFTY26DEC69400CE", 30, 600),
+                                    ("NSE:NIFTYNOFREEZE", 65, 1755)):
+            with self.subTest(symbol=symbol):
+                spec = self.spec(symbol)
+                self.assertEqual((spec.lot_size, spec.freeze_quantity), (lot, freeze))
+        self.assertIsNone(self.spec("NSE:FINNIFTYX").freeze_quantity)
+
+    def test_stricter_master_freeze_is_respected(self):
+        master = {"NSE:N": {"underSym": "NIFTY", "minLotSize": 65, "qtyFreeze": "1300", "tradeStatus": 1}}
+        with patch("trading._load_symbol_master", return_value=master):
+            self.assertEqual(contract_spec("NSE:N").freeze_quantity, 1300)
+
+    def test_large_funds_are_capped_to_one_order_freeze_limit(self):
+        for symbol, freeze in (("BSE:SENSEX26D1071400CE", 1000),
+                               ("NSE:NIFTY26D0831100CE", 1755),
+                               ("NSE:BANKNIFTY26DEC69400CE", 600)):
+            with self.subTest(symbol=symbol):
+                client = Mock()
+                client.funds.return_value = funds(50_000_000)
+                with patch.dict("os.environ", {"FYERS_FUNDS_RESERVE": "0", "FYERS_MAX_QUANTITY": "10000"}):
+                    sizer = FundsSizer(client, self.spec(symbol))
+                with redirect_stdout(StringIO()):
+                    quantity = sizer(100)
+                self.assertEqual(quantity, freeze)
+                self.assertGreater(sizer.last_result["capped_from"], freeze)
+
+    def test_lower_env_max_quantity_still_applies(self):
+        client = Mock()
+        client.funds.return_value = funds(50_000_000)
+        with patch.dict("os.environ", {"FYERS_FUNDS_RESERVE": "0", "FYERS_MAX_QUANTITY": "200"}):
+            sizer = FundsSizer(client, self.spec("NSE:NIFTY26D0831100CE"))
+        with redirect_stdout(StringIO()):
+            self.assertEqual(sizer(100), 195)
+
+    def test_small_funds_unaffected(self):
+        client = Mock()
+        client.funds.return_value = funds(10000)
+        with patch.dict("os.environ", {"FYERS_FUNDS_RESERVE": "0", "FYERS_MAX_QUANTITY": "10000"}):
+            sizer = FundsSizer(client, self.spec("BSE:SENSEX26D1071400CE"))
+        with redirect_stdout(StringIO()):
+            self.assertEqual(sizer(100), 40)
+        self.assertNotIn("capped_from", sizer.last_result)
+
+    def test_every_order_including_exits_stays_within_freeze(self):
+        client = Mock()
+        client.funds.return_value = funds(50_000_000)
+        with patch.dict("os.environ", {"FYERS_FUNDS_RESERVE": "0", "FYERS_MAX_QUANTITY": "10000"}):
+            sizer = FundsSizer(client, self.spec("NSE:BANKNIFTY26DEC69400CE"))
+        trader = BreakoutTrader(make_call(), "NSE:BANKNIFTY26DEC69400CE", 30, 30,
+                                FyersOrderExecutor(None), entry_sizer=sizer)
+        with redirect_stdout(StringIO()):
+            for price in (100, 102, 102.5, 120, 130, 80):
+                trader.on_price(price)
+        self.assertTrue(trader.order_history)
+        for order in trader.order_history:
+            self.assertLessEqual(order.quantity, 600)
+            self.assertEqual(order.quantity % 30, 0)
+
+
 class EntrySizingTests(unittest.TestCase):
     def test_market_entry_uses_breakout_ltp_and_never_resizes_exits(self):
         client = Mock()
