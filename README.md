@@ -27,6 +27,10 @@ services, credentials, and running processes may differ from the local checkout.
 | [market_data_ws.py](./market_data_ws.py) | FYERS market-data socket and deterministic mock feed |
 | [auth.py](./auth.py) | Credential validation, optional refresh, and interactive authorization |
 | [app.py](./app.py) | Independent HTTP market-data API |
+| [tenant_config.py](./tenant_config.py) | Opt-in per-account configuration and isolation from the default `.env` |
+| [signal_bus.py](./signal_bus.py) | SQLite event log that fans one signal source out to every account |
+| [signal_ingest.py](./signal_ingest.py) | Single Telegram reader publishing assembled calls/commands to the bus |
+| [deploy/systemd/](./deploy/systemd/) | Unit templates: one ingest, one executor per account |
 | [journal_report.py](./journal_report.py) | Read-only journal inspection |
 | [reconcile_journal.py](./reconcile_journal.py) | Explicit legacy-record acknowledgement with broker-flat validation |
 | [tests/](./tests/) | Unit, integration, incident fixtures, and guarded offline runner |
@@ -65,6 +69,46 @@ Runtime modules and documented maintenance tools remain in place. A file is not
 dead code merely because it is invoked as a CLI rather than imported. Generated
 caches are disposable; private environment files and the virtual environment are
 preserved. Local cleanup does not remove independently deployed EC2 files.
+
+## Multi-tenant execution
+
+One Telegram source drives several FYERS accounts. Each account runs in its own
+executor process, so one account's crash, expired token or reconciliation stop
+does not affect another.
+
+```
+Telegram -> signal_ingest.py -> signal_bus.sqlite3 -> live_trader.py --signal-source bus            (default account)
+                                                   -> live_trader.py --tenant <id> --signal-source bus (each tenant)
+```
+
+- **Source.** Only `signal_ingest.py` reads Telegram. Every executor receives
+  the same calls and commands, in the same order, already assembled. Duplicate
+  deliveries are dropped by (kind, chat, message). Executors start at the
+  newest event, matching the "new calls only" behavior of the direct listener.
+- **Isolation.** `--tenant <id>` loads only `tenants/<id>.env` (see
+  [tenants/tenant.env.example](./tenants/tenant.env.example)). Account-scoped
+  variables and everything from the default `.env` are removed first. The
+  token, journal and mock journal default to `~/.fyers/tenants/<id>/`, and the
+  default account's paths are refused. Orders carry a per-tenant `orderTag`.
+  The existing account lock and startup refusal apply per account.
+- **Identity.** With `FYERS_EXPECTED_ACCOUNT_ID` set (always set for tenants),
+  a token whose profile `fy_id` differs is refused and never cached.
+- **Staleness.** In bus mode a call older than `SIGNAL_MAX_AGE_SECONDS`
+  (default 60) when this account receives it is not traded. A call that arrives
+  while the account is idle is journaled as `SKIPPED_STALE`. A call queued
+  behind an active trade is checked again before it starts. The direct
+  Telegram flow is unchanged and has no staleness guard.
+- **Per-account controls.** `FYERS_SIZING_FRACTION` (default 0.50),
+  `FYERS_MAX_QUANTITY`, `FYERS_FUNDS_RESERVE`, `TENANT_ENABLED` (kill switch)
+  and `TENANT_FORCE_DRY_RUN` (shadow mode).
+- **Ingest health.** Ingest writes a heartbeat every 10 seconds. Executors warn
+  when it is missing or older than 60 seconds. Open trades are still managed
+  from each account's own market-data socket.
+- **Limits.** Executors share one host and one bus file; this does not fence
+  other hosts. Accounts trading the same strike add up their quantity, and fills
+  and exits can differ between accounts. Each journal is the record for its
+  own account. Confirm broker/exchange rules for running several accounts from
+  one server (for example static-IP registration) before going live.
 
 ## Current implementation and limits
 

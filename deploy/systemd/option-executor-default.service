@@ -1,0 +1,17 @@
+# Default account (repository .env, default ~/.fyers paths) reading the signal bus.
+# Do not also run live_trader.py --telegram-chat: one Telethon session, one reader.
+[Unit]
+Description=Option bot executor (default account)
+After=option-signal-ingest.service
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user/option-trading-aws-bot
+ExecStart=/home/ec2-user/option-trading-aws-bot/.venv/bin/python -u live_trader.py --signal-source bus
+# Exit 2 is a deliberate refusal (auth, open positions, day off): do not loop.
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

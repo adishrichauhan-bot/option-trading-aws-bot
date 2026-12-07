@@ -31,6 +31,34 @@ class TradeCommand:
     reply_to_message_id: int | None = None
     awaiting_levels: bool = False
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action, "trade_id": self.trade_id,
+            "instrument_name": self.instrument_name,
+            "trigger_range": list(self.trigger_range) if self.trigger_range is not None else None,
+            "buy_above": self.buy_above,
+            "targets": list(self.targets) if self.targets is not None else None,
+            "stoploss": self.stoploss, "exit_price": self.exit_price, "raw_text": self.raw_text,
+            "message_id": self.message_id, "reply_to_message_id": self.reply_to_message_id,
+            "awaiting_levels": self.awaiting_levels,
+        }
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "TradeCommand":
+        trigger_range = value.get("trigger_range")
+        targets = value.get("targets")
+        return cls(
+            action=str(value["action"]), trade_id=value.get("trade_id"),
+            instrument_name=value.get("instrument_name"),
+            trigger_range=(float(trigger_range[0]), float(trigger_range[1])) if trigger_range else None,
+            buy_above=value.get("buy_above"),
+            targets=tuple(float(item) for item in targets) if targets is not None else None,
+            stoploss=value.get("stoploss"), exit_price=value.get("exit_price"),
+            raw_text=value.get("raw_text") or "", message_id=value.get("message_id"),
+            reply_to_message_id=value.get("reply_to_message_id"),
+            awaiting_levels=bool(value.get("awaiting_levels", False)),
+        )
+
 
 _NUMBER = r"\d+(?:\.\d+)?"
 _TRADE_ID = re.compile(r"\bFB-\d{8}-\d{4,}\b", re.IGNORECASE)
@@ -203,7 +231,7 @@ class TradeRegistry:
                 isinstance(order, dict) and order.get('status') in {'FILLED', 'CANCELLED', 'REJECTED', 'EXPIRED'}
                 for order in orders
             )
-            skipped = status in {'SKIPPED_SIZING', 'SKIPPED_DAY_OFF'} and not orders and payload.get('remaining_quantity', 0) == 0
+            skipped = status in {'SKIPPED_SIZING', 'SKIPPED_DAY_OFF', 'SKIPPED_STALE'} and not orders and payload.get('remaining_quantity', 0) == 0
             if not skipped and not (status == 'CLOSED' and flat and terminal_orders):
                 unresolved.append(trade_id)
         return unresolved

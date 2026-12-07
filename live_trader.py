@@ -11,7 +11,9 @@ import asyncio
 import json
 import os
 import re
+import sys
 import time
+from datetime import datetime, timezone
 from queue import Queue
 from pathlib import Path
 from threading import Event, Thread
@@ -34,6 +36,53 @@ from telegram_trade_listener import TradeCallMessage, listen_for_trade_calls
 from trade_lifecycle import TradeCommand, TradeRegistry
 from startup_recovery import RecoveryRequired, startup_session
 from trading_policy import TradingDayOff, ensure_trading_day
+from tenant_config import (
+    TenantConfigError,
+    activate_tenant,
+    active_tenant_id,
+    extract_tenant_arg,
+    force_dry_run,
+)
+
+
+DEFAULT_SIGNAL_MAX_AGE_SECONDS = 60.0
+INGEST_STALE_SECONDS = 60.0
+
+
+class QueuedSignal(str):
+    """Signal text queued behind an active trade, keeping its source time.
+
+    A plain ``str`` everywhere else; the timestamp lets a tenant that was busy
+    refuse a call that has gone stale while it waited.
+    """
+
+    message_date: str | None
+
+    def __new__(cls, text: str, message_date: str | None = None) -> "QueuedSignal":
+        value = super().__new__(cls, text)
+        value.message_date = message_date
+        return value
+
+
+def signal_age_seconds(message_date: str | None, now: datetime | None = None) -> float | None:
+    if not message_date:
+        return None
+    try:
+        sent = datetime.fromisoformat(message_date)
+    except ValueError:
+        return None
+    if sent.tzinfo is None:
+        sent = sent.replace(tzinfo=timezone.utc)
+    return ((now or datetime.now(timezone.utc)) - sent).total_seconds()
+
+
+def is_stale(message_date: str | None, max_age: float | None, now: datetime | None = None) -> bool:
+    """Only an explicit positive max age enables the guard (bus mode)."""
+    if not max_age or max_age <= 0:
+        return False
+    age = signal_age_seconds(message_date, now)
+    # Bus events always carry a time; unknown age is refused rather than traded.
+    return age is None or age > max_age
 
 
 def _positive_int(value: str, label: str) -> int:
@@ -119,6 +168,50 @@ def _telegram_worker(
         calls.put(exc)
 
 
+def _bus_worker(
+    bus_file: str,
+    tenant_id: str,
+    calls: Queue[TradeCallMessage | TradeCommand | BaseException],
+    stop_event: Event,
+    poll_seconds: float = 0.2,
+) -> None:
+    """Deliver NEW bus events into the same queue the Telegram worker used."""
+    from dataclasses import replace
+
+    from signal_bus import SignalBus
+
+    try:
+        bus = SignalBus(bus_file)
+        cursor = bus.latest_seq()  # New calls only, as with a fresh Telegram listener.
+        bus.set_cursor(tenant_id, cursor)
+        print(f"[{tenant_id}] Reading signal bus {bus.path} after seq={cursor}.", flush=True)
+        ingest_warned = False
+        next_health_check = 0.0
+        while not stop_event.is_set():
+            events = bus.read_after(cursor)
+            for record in events:
+                event = record.event
+                if isinstance(event, TradeCallMessage) and not event.message_date:
+                    event = replace(event, message_date=record.received_at.isoformat())
+                calls.put(event)
+                cursor = record.seq
+            if events:
+                bus.set_cursor(tenant_id, cursor)
+            if time.monotonic() >= next_health_check:
+                next_health_check = time.monotonic() + 30
+                beat = bus.last_heartbeat()
+                stale = beat is None or (datetime.now(timezone.utc) - beat).total_seconds() > INGEST_STALE_SECONDS
+                if stale and not ingest_warned:
+                    print(f"[{tenant_id}] WARNING: signal ingest heartbeat is missing or stale; "
+                          "no new calls will arrive. Open trades are still managed.", flush=True)
+                elif not stale and ingest_warned:
+                    print(f"[{tenant_id}] Signal ingest heartbeat restored.", flush=True)
+                ingest_warned = stale
+            stop_event.wait(poll_seconds)
+    except BaseException as exc:  # Forward bus failures to the main thread.
+        calls.put(exc)
+
+
 def _mock_price_sequence(signal: object, raw_prices: str | None) -> list[float]:
     if raw_prices:
         try:
@@ -196,6 +289,9 @@ def run_trade(
         print("Mock market mode enabled; live orders are disabled.")
     else:
         live = is_live_trading_window()
+        if live and force_dry_run():
+            live = False
+            print(f"Tenant {active_tenant_id()} has TENANT_FORCE_DRY_RUN=true; live orders are disabled.")
         print(
             "Automatic session mode: "
             f"{'LIVE' if live else 'DRY RUN'} (Monday-Thursday, 09:00-15:40 IST; Friday off)."
@@ -290,7 +386,12 @@ def run_trade(
                         raise event
                     if isinstance(event, TradeCallMessage):
                         if pending_signals is not None:
-                            pending_signals.append(telegram_call_to_signal(event))
+                            if is_stale(event.message_date, getattr(args, "signal_max_age_seconds", None)):
+                                print(f"Skipping stale queued call {event.instrument_name} "
+                                      f"(message {event.message_id}).", flush=True)
+                            else:
+                                pending_signals.append(QueuedSignal(
+                                    telegram_call_to_signal(event), event.message_date))
                         continue
                     if not _command_applies(event, trade_id, source_message_ids):
                         print(f"Ignoring control command for another trade: {event.raw_text}")
@@ -360,8 +461,38 @@ def run_trade(
     return trader.closed
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    tenant_arg = extract_tenant_arg(argv)
+    if tenant_arg:
+        # Activate before any env-based default below is read.
+        try:
+            tenant = activate_tenant(tenant_arg)
+        except TenantConfigError as exc:
+            print(f"Trading NOT READY: {exc}", flush=True)
+            raise SystemExit(2) from None
+        if not tenant.enabled:
+            print(f"Tenant {tenant.tenant_id} is disabled (TENANT_ENABLED=false); not starting.", flush=True)
+            raise SystemExit(2)
+        print(f"Tenant {tenant.tenant_id}: journal {tenant.registry_path}; order tag {tenant.order_tag}"
+              f"{'; FORCED DRY RUN' if tenant.force_dry_run else ''}.", flush=True)
+
     parser = argparse.ArgumentParser(description="Run the simple Fyers trade assistant")
+    parser.add_argument("--tenant", help="Trade a tenant account from tenants/<tenant>.env")
+    parser.add_argument(
+        "--signal-source",
+        choices=("telegram", "bus"),
+        default=os.getenv("SIGNAL_SOURCE", "telegram"),
+        help="Read calls directly from Telegram, or from the shared signal bus fed by signal_ingest.py",
+    )
+    parser.add_argument("--signal-bus", default=os.getenv("SIGNAL_BUS_PATH", "~/.fyers/signal_bus.sqlite3"),
+                        help="Shared signal bus SQLite path (bus source)")
+    parser.add_argument(
+        "--signal-max-age-seconds",
+        type=float,
+        default=float(os.getenv("SIGNAL_MAX_AGE_SECONDS", str(DEFAULT_SIGNAL_MAX_AGE_SECONDS))),
+        help="Bus source: skip calls older than this when they reach this account (0 disables)",
+    )
     parser.add_argument("--signal-file", type=Path, help="Optional file containing a trade call")
     parser.add_argument(
         "--telegram-chat",
@@ -396,7 +527,12 @@ def main() -> None:
                         default=os.getenv("FYERS_SIZING_ROUNDING", "floor"),
                         help="Whole-lot sizing rule; ceil skips orders exceeding funds")
     parser.add_argument("--interval", type=float, default=0.05, help="Minimum delay between processed ticks")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.signal_source == "bus" and args.signal_file:
+        parser.error("--signal-file cannot be combined with --signal-source bus")
+    if args.signal_source != "bus":
+        # The staleness guard is part of bus fan-out; the direct flow is unchanged.
+        args.signal_max_age_seconds = None
 
     if not args.mock_market:
         try:
@@ -430,7 +566,16 @@ def _run_engine(args: argparse.Namespace, registry: TradeRegistry) -> None:
     telegram_stop = Event()
     calls: Queue[TradeCallMessage | TradeCommand | BaseException] | None = None
     pending_signals: list[str] = []
-    if args.telegram_chat:
+    if getattr(args, "signal_source", "telegram") == "bus":
+        calls = Queue()
+        telegram_thread = Thread(
+            target=_bus_worker,
+            args=(args.signal_bus, active_tenant_id() or "default", calls, telegram_stop),
+            name="signal-bus-reader",
+            daemon=True,
+        )
+        telegram_thread.start()
+    elif args.telegram_chat:
         calls = Queue()
         telegram_thread = Thread(
             target=_telegram_worker,
@@ -444,9 +589,14 @@ def _run_engine(args: argparse.Namespace, registry: TradeRegistry) -> None:
     try:
         while True:
             if calls is not None:
+                max_age = getattr(args, "signal_max_age_seconds", None)
                 if pending_signals:
                     item = None
                     signal_text = pending_signals.pop(0)
+                    # Reentries built from a live command are current by construction.
+                    if isinstance(signal_text, QueuedSignal) and is_stale(signal_text.message_date, max_age):
+                        print("Skipping a queued call that went stale while a trade was active.", flush=True)
+                        continue
                     trade_id = "reentry"
                     source_message_ids = ()
                 else:
@@ -455,6 +605,14 @@ def _run_engine(args: argparse.Namespace, registry: TradeRegistry) -> None:
                         raise item
                     if isinstance(item, TradeCommand):
                         print(f"Ignoring control command without an active trade: {item.raw_text}")
+                        continue
+                    if is_stale(item.message_date, max_age):
+                        stale_id = registry.create({"instrument": item.instrument_name,
+                                                    "message_id": item.message_id})
+                        registry.update(stale_id, "SKIPPED_STALE", remaining_quantity=0, orders=[],
+                                        message_date=item.message_date)
+                        print(f"Skipping stale call {item.instrument_name} as {stale_id}: older than "
+                              f"{max_age:g}s when this account received it.", flush=True)
                         continue
                     signal_text = telegram_call_to_signal(item)
                     trade_id = registry.create(

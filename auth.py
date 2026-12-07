@@ -24,7 +24,10 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 
-load_dotenv()
+# A tenant process gets its configuration only from tenant_config; never let the
+# default account's .env fill gaps in another account's configuration.
+if not os.getenv("TENANT_ID"):
+    load_dotenv()
 
 TOKEN_ENDPOINT = "https://api-t1.fyers.in/api/v3/validate-authcode"
 REFRESH_ENDPOINT = "https://api-t1.fyers.in/api/v3/validate-refresh-token"
@@ -44,6 +47,7 @@ def trading_credentials() -> tuple[str, str]:
     candidates = dict.fromkeys((os.getenv("FYERS_ACCESS_TOKEN"), cached.get("access_token")))
     for token in candidates:
         if token and access_token_works(client_id, token):
+            ensure_expected_account(client_id, token)
             return client_id, token
     refresh_token = os.getenv("refresh_token") or cached.get("refresh_token")
     secret_key, pin = os.getenv("secret_key"), os.getenv("pin")
@@ -58,7 +62,10 @@ def trading_credentials() -> tuple[str, str]:
         token = refreshed.get("access_token")
         if not token or not access_token_works(client_id, token):
             raise ValueError("Refreshed token failed validation")
+        ensure_expected_account(client_id, token)
         write_tokens({**cached, **refreshed})
+    except FyersAuthenticationError:
+        raise
     except Exception:
         # Refresh responses/exceptions can include credentials; do not forward them.
         raise FyersAuthenticationError(
@@ -66,6 +73,36 @@ def trading_credentials() -> tuple[str, str]:
         ) from None
     print("Fyers access token refreshed and validated.", flush=True)
     return client_id, token
+
+
+def profile_account_id(profile: Any) -> str | None:
+    data = profile.get("data") if isinstance(profile, dict) else None
+    account = data.get("fy_id") if isinstance(data, dict) else None
+    return account.strip().upper() if isinstance(account, str) and account.strip() else None
+
+
+def ensure_expected_account(client_id: str, access_token: str, profile: Any = None) -> None:
+    """Refuse a token for a different account when FYERS_EXPECTED_ACCOUNT_ID is set.
+
+    Unset (the default account) keeps the previous behavior and makes no request.
+    """
+    expected = (os.getenv("FYERS_EXPECTED_ACCOUNT_ID") or "").strip().upper()
+    if not expected:
+        return
+    if profile is None:
+        try:
+            profile = build_client(client_id, access_token).get_profile()
+        except Exception:
+            raise FyersAuthenticationError("Fyers profile check failed; account identity unknown") from None
+    actual = profile_account_id(profile)
+    if actual is None:
+        raise FyersAuthenticationError("Fyers profile has no account ID; account identity unknown")
+    if actual != expected:
+        # Never print either full ID: logs may be shared.
+        raise FyersAuthenticationError(
+            "Fyers token belongs to a different account than FYERS_EXPECTED_ACCOUNT_ID. "
+            "Check this tenant's client_id and token_file, then run auth.py for this tenant."
+        )
 
 
 def required_env(name: str) -> str:
@@ -244,7 +281,18 @@ def refresh_access_token(
     }
 
 
-def main() -> Any:
+def main(argv: list[str] | None = None) -> Any:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Authorize a FYERS account")
+    parser.add_argument("--tenant", help="Authorize this tenant (tenants/<tenant>.env) instead of the default account")
+    # Programmatic calls never read sys.argv; the CLI passes it explicitly.
+    args = parser.parse_args([] if argv is None else argv)
+    if args.tenant:
+        from tenant_config import activate_tenant
+
+        tenant = activate_tenant(args.tenant)
+        print(f"Authorizing tenant {tenant.tenant_id}.")
     redirect_uri = required_env("redirect_uri")
     client_id = required_env("client_id")
     secret_key = required_env("secret_key")
@@ -299,9 +347,12 @@ def main() -> Any:
         raise RuntimeError("Fyers profile check failed") from None
     if not response_is_ok(profile):
         raise RuntimeError("Fyers profile check failed")
+    ensure_expected_account(client_id, access_token, profile)
     print("Fyers authentication is ready.")
     return fyers
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    main(sys.argv[1:])

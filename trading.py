@@ -210,6 +210,11 @@ class FyersOrderExecutor:
         self.client = client
         self.live = live
         self.product_type = os.getenv("FYERS_PRODUCT_TYPE", "INTRADAY")
+        # Fyers orderTag accepts alphanumeric characters only. Tenants get their
+        # own tag so each account's bot orders are attributable.
+        self.order_tag = os.getenv("FYERS_ORDER_TAG") or "mvpTrader"
+        if not re.fullmatch(r"[A-Za-z0-9]{1,20}", self.order_tag):
+            raise ValueError("FYERS_ORDER_TAG must be 1-20 alphanumeric characters")
         self.poll_interval = float(os.getenv("FYERS_ORDER_POLL_SECONDS", "1"))
         if not math.isfinite(self.poll_interval) or self.poll_interval < 0:
             raise ValueError("FYERS_ORDER_POLL_SECONDS must be nonnegative and finite")
@@ -360,8 +365,7 @@ class FyersOrderExecutor:
             "offlineOrder": False,
             "stopLoss": 0,
             "takeProfit": 0,
-            # Fyers orderTag accepts alphanumeric characters only.
-            "orderTag": "mvpTrader",
+            "orderTag": self.order_tag,
             "isSliceOrder": False,
         }
         return self._place_order(order, reason)
@@ -382,7 +386,7 @@ class FyersOrderExecutor:
             "offlineOrder": False,
             "stopLoss": 0,
             "takeProfit": 0,
-            "orderTag": "mvpTrader",
+            "orderTag": self.order_tag,
             "isSliceOrder": False,
         }
         return self._place_order(order, reason)
@@ -1054,7 +1058,10 @@ def _load_symbol_master(exchange: str) -> dict[str, Any]:
     if cache_path.exists() and dt.datetime.fromtimestamp(
         cache_path.stat().st_mtime, tz=dt.timezone.utc
     ).date().isoformat() == today:
-        return json.loads(cache_path.read_text(encoding="utf-8"))
+        try:
+            return json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass  # Corrupt or unreadable cache: download a fresh copy below.
 
     try:
         response = requests.get(
@@ -1068,7 +1075,11 @@ def _load_symbol_master(exchange: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Unexpected {master} symbol-master response")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(data), encoding="utf-8")
+    # Several tenant processes share this public cache. Write a private
+    # temporary file and atomically replace, so no reader sees a partial file.
+    temporary = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(data), encoding="utf-8")
+    temporary.replace(cache_path)
     return data
 
 

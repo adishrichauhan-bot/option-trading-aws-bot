@@ -26,3 +26,6 @@ token.json
 *.sqlite3-wal
 *.sqlite3-shm
 *.log
+
+# Per-tenant account configuration holds credentials; only the example is tracked.
+tenants/*.env

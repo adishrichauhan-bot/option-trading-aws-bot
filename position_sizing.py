@@ -99,10 +99,22 @@ def available_balance(response: Any, symbol: str) -> Decimal:
     return number(matches[0].get(field), field)
 
 
+DEFAULT_SIZING_FRACTION = Decimal("0.50")
+
+
+def sizing_fraction(value: Any) -> Decimal:
+    """Share of available funds one entry may use: 0 < fraction <= 1."""
+    fraction = number(value, "sizing fraction", positive=True)
+    if fraction > 1:
+        raise SizingError("Sizing fraction must be greater than 0 and at most 1")
+    return fraction
+
+
 def calculate_quantity(funds: Any, price: Any, lot_size: int, *, max_quantity: int = 10000,
-                       reserve: Any = 0, rounding: str = "floor") -> int:
+                       reserve: Any = 0, rounding: str = "floor",
+                       fraction: Any = DEFAULT_SIZING_FRACTION) -> int:
     available = number(funds, "available funds")
-    budget = min(available * Decimal("0.50"), available - number(reserve, "funds reserve"))
+    budget = min(available * sizing_fraction(fraction), available - number(reserve, "funds reserve"))
     unit_price = number(price, "entry price", positive=True)
     lot_size = positive_integer(lot_size, "lot size")
     max_quantity = positive_integer(max_quantity, "maximum quantity")
@@ -134,6 +146,7 @@ class FundsSizer:
         if spec.freeze_quantity is not None:
             self.max_quantity = min(self.max_quantity, spec.freeze_quantity)
         self.reserve = number(os.getenv("FYERS_FUNDS_RESERVE", "0"), "FYERS_FUNDS_RESERVE")
+        self.fraction = sizing_fraction(os.getenv("FYERS_SIZING_FRACTION") or DEFAULT_SIZING_FRACTION)
         self.last_result: dict[str, Any] | None = None
 
     def __call__(self, entry_price: float) -> int:
@@ -145,20 +158,22 @@ class FundsSizer:
         self.last_result = {
             "symbol": self.spec.symbol, "available_funds": str(funds), "reserve": str(self.reserve),
             "entry_price": entry_price, "lot_size": self.spec.lot_size,
+            "sizing_fraction": str(self.fraction),
             "freeze_quantity": self.spec.freeze_quantity, "max_quantity": self.max_quantity,
             "rounding": self.rounding,
         }
         try:
             quantity = calculate_quantity(funds, entry_price, self.spec.lot_size,
                                           max_quantity=self.max_quantity, reserve=self.reserve,
-                                          rounding=self.rounding)
+                                          rounding=self.rounding, fraction=self.fraction)
         except SizingError as exc:
             self.last_result.update(status="SKIPPED", reason=str(exc))
             print("ENTRY SIZING SKIPPED: " + json.dumps(self.last_result), flush=True)
             raise
         try:  # Diagnostic only; must never block a valid, already-capped entry.
             uncapped = calculate_quantity(funds, entry_price, self.spec.lot_size, max_quantity=10**9,
-                                          reserve=self.reserve, rounding="floor")
+                                          reserve=self.reserve, rounding="floor",
+                                          fraction=self.fraction)
         except SizingError:
             uncapped = quantity
         if uncapped > quantity:

@@ -224,6 +224,36 @@ A successful API profile check now does not establish earlier credential health.
 Likewise a current quote does not reconstruct an earlier executable ask. Do not
 replay historical instructions as a diagnostic action against a real account.
 
+## Multi-tenant operation
+
+Add an account:
+
+1. `cp tenants/tenant.env.example tenants/<id>.env`, fill in this account's own
+   FYERS app and `FYERS_EXPECTED_ACCOUNT_ID`, then `chmod 600 tenants/<id>.env`.
+2. Authorize each trading morning (or configure `pin` for refresh):
+   `python auth.py --tenant <id>`. A token for a different account is refused.
+3. Start in shadow mode first: `TENANT_FORCE_DRY_RUN=true`, then compare its
+   journal with the default account's journal before enabling live orders.
+
+Run, with exactly one Telegram reader:
+
+```bash
+python signal_ingest.py                               # only Telegram reader
+python live_trader.py --signal-source bus             # default account (.env)
+python live_trader.py --tenant <id> --signal-source bus
+```
+
+Do not run `live_trader.py --telegram-chat` while ingest is running: both would
+use the same Telethon session. Unit templates are in
+[deploy/systemd/](./deploy/systemd/), for example
+`sudo systemctl start option-executor@<id>`. Exit code 2 is a deliberate refusal
+and is not auto-restarted.
+
+Inspect one account's journal:
+`python journal_report.py --journal ~/.fyers/tenants/<id>/trade_lifecycle.sqlite3`.
+To stop one account, set `TENANT_ENABLED=false` or stop its unit. Stopping a
+process does not close its broker positions.
+
 ## Maintenance and rollback
 
 Review local changes before updating or consolidating documentation. Do not force

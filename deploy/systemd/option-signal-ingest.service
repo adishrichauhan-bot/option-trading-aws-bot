@@ -1,0 +1,16 @@
+# The ONLY Telegram reader. Publishes assembled calls/commands to the signal bus.
+# Install: sudo cp deploy/systemd/*.service /etc/systemd/system/ && sudo systemctl daemon-reload
+[Unit]
+Description=Option bot Telegram signal ingest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user/option-trading-aws-bot
+ExecStart=/home/ec2-user/option-trading-aws-bot/.venv/bin/python -u signal_ingest.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

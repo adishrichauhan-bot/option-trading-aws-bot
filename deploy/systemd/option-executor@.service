@@ -1,0 +1,18 @@
+# One executor per tenant: systemctl start option-executor@<tenant-id>
+# Config: tenants/<tenant-id>.env. Authorize first: python auth.py --tenant <tenant-id>
+[Unit]
+Description=Option bot executor (tenant %i)
+After=option-signal-ingest.service
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user/option-trading-aws-bot
+# Never let the default account's .env load into a tenant process.
+Environment=PYTHON_DOTENV_DISABLED=1
+ExecStart=/home/ec2-user/option-trading-aws-bot/.venv/bin/python -u live_trader.py --tenant %i --signal-source bus
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
