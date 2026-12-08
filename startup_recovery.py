@@ -91,11 +91,15 @@ class AccountLock:
 class StartupPermit:
     account_key: str
     active: bool = True
+    # Broker positions that existed at startup and were deliberately left
+    # unmanaged (allow_open_positions). The engine never adopts or exits them.
+    ignored_open_positions: int = 0
 
 
 @contextmanager
 def startup_session(client: Any, registry: Any, *, lock_directory: Path | None = None,
-                    reconciliation_note: str | None = None):
+                    reconciliation_note: str | None = None,
+                    allow_open_positions: bool = False):
     """Hold ownership through execution; yield only after durable flat decision.
 
     Read snapshots are sequential observations, not an atomic account snapshot.
@@ -150,9 +154,11 @@ def startup_session(client: Any, registry: Any, *, lock_directory: Path | None =
                                 position_count=len(positions), unresolved_count=len(unresolved))
             if pending:
                 raise RecoveryRequired('OPEN_ORDERS')
-            if open_positions:
+            if open_positions and not allow_open_positions:
                 raise RecoveryRequired('OPEN_POSITIONS')
-            if unresolved and reconciliation_note is not None:
+            observations['ignored_open_positions'] = open_positions if allow_open_positions else 0
+            # Legacy acknowledgement asserts broker flatness, so never with exposure.
+            if unresolved and reconciliation_note is not None and not open_positions:
                 try:
                     registry.reconcile_legacy_flat(owner.account_key, reconciliation_note)
                     unresolved = registry.unresolved_trade_ids(owner.account_key)
@@ -162,13 +168,15 @@ def startup_session(client: Any, registry: Any, *, lock_directory: Path | None =
         except RecoveryRequired as exc:
             reason = str(exc)
         try:
+            ready_reason = 'OPEN_POSITIONS_IGNORED' if observations.get('ignored_open_positions') else 'FLAT_CONFIRMED'
             registry.record_startup(owner.account_key, 'REFUSED' if reason else 'READY',
-                                    reason or 'FLAT_CONFIRMED', observations)
+                                    reason or ready_reason, observations)
         except Exception:
             raise RecoveryRequired('RECOVERY_STORE_FAILED') from None
         if reason:
             raise RecoveryRequired(reason)
-        permit = StartupPermit(owner.account_key)
+        permit = StartupPermit(owner.account_key,
+                               ignored_open_positions=observations.get('ignored_open_positions', 0))
         try:
             yield permit
         finally:

@@ -1,4 +1,5 @@
 """Startup containment uses synthetic broker state and isolated journals only."""
+import json
 import os
 from contextlib import redirect_stdout
 from io import StringIO
@@ -218,9 +219,31 @@ class StartupRecoveryTests(unittest.TestCase):
         with AccountLock('TEST123', self.root/'locks'):
             pass
 
-    def test_integrated_cli_refuses_before_listener_and_execution(self):
+    def test_integrated_cli_starts_with_open_positions_and_leaves_them_unmanaged(self):
         import live_trader
         self.client.positions.return_value['netPositions'] = [{'symbol': 'NSE:FAKE', 'netQty': 20}]
+        with (patch.dict(os.environ, {'TRADE_REGISTRY_PATH': str(self.root/'journal.sqlite3')}),
+              patch.object(sys, 'argv', ['live_trader.py', '--telegram-chat', 'fake']),
+              patch.object(live_trader, 'authenticated_client', return_value=self.client),
+              patch('startup_recovery.Path.home', return_value=self.root),
+              patch.object(live_trader, '_run_engine') as engine,
+              redirect_stdout(StringIO()) as output):
+            live_trader.main()
+        engine.assert_called_once()
+        self.assertIn('1 existing open position(s) ignored', output.getvalue())
+        self.assertIn('Startup reconciliation passed', output.getvalue())
+        # Ignoring is read-only: no order, cancel, or exit was sent for it.
+        self.assertTrue({call[0] for call in self.client.mock_calls} <=
+                        {'get_profile', 'orderbook', 'tradebook', 'positions'})
+        with TradeRegistry(self.root/'journal.sqlite3')._connection() as db:
+            rows = db.execute('SELECT outcome, reason FROM startup_recovery_v1').fetchall()
+        self.assertEqual(rows, [('READY', 'OPEN_POSITIONS_IGNORED')])
+
+    def test_integrated_cli_still_refuses_pending_orders_before_listener_and_execution(self):
+        import live_trader
+        self.client.positions.return_value['netPositions'] = [{'symbol': 'NSE:FAKE', 'netQty': 20}]
+        self.client.orderbook.return_value['orderBook'] = [
+            {'id': 'FOREIGN', 'status': 6, 'qty': 100, 'filledQty': 0}]
         with (patch.dict(os.environ, {'TRADE_REGISTRY_PATH': str(self.root/'journal.sqlite3')}),
               patch.object(sys, 'argv', ['live_trader.py', '--telegram-chat', 'fake']),
               patch.object(live_trader, 'authenticated_client', return_value=self.client),
@@ -233,7 +256,28 @@ class StartupRecoveryTests(unittest.TestCase):
             self.assertEqual(stopped.exception.code, 2)
         worker.assert_not_called()
         run.assert_not_called()
-        self.assertIn('OPEN_POSITIONS', output.getvalue())
+        self.assertIn('OPEN_ORDERS', output.getvalue())
+
+    def test_allow_open_positions_admits_exposure_but_never_reconciles_it_as_flat(self):
+        trade_id = self.registry.create({})
+        self.client.positions.return_value['netPositions'] = [
+            {'symbol': 'NSE:A', 'netQty': 20}, {'symbol': 'NSE:B', 'netQty': -10}, {'symbol': 'NSE:C', 'netQty': 0}]
+        with self.session(allow_open_positions=True, reconciliation_note='Operator confirmed') as permit:
+            self.assertTrue(permit.active)
+            self.assertEqual(permit.ignored_open_positions, 2)
+        # Exposure exists, so legacy records are not acknowledged as flat.
+        self.assertEqual(self.registry.unresolved_trade_ids(), [trade_id])
+        with self.registry._connection() as db:
+            outcome, reason, observations = db.execute(
+                'SELECT outcome, reason, observations FROM startup_recovery_v1').fetchone()
+        self.assertEqual((outcome, reason), ('READY', 'OPEN_POSITIONS_IGNORED'))
+        self.assertEqual(json.loads(observations)['ignored_open_positions'], 2)
+
+    def test_allow_open_positions_on_a_flat_account_is_a_normal_flat_start(self):
+        with self.session(allow_open_positions=True) as permit:
+            self.assertEqual(permit.ignored_open_positions, 0)
+        with self.registry._connection() as db:
+            self.assertEqual(db.execute('SELECT reason FROM startup_recovery_v1').fetchone(), ('FLAT_CONFIRMED',))
 
     def test_integrated_cli_holds_lock_during_engine_and_releases_on_failure(self):
         import live_trader

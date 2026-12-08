@@ -415,7 +415,15 @@ def main() -> None:
         return
     try:
         client = authenticated_client()
-        with startup_session(client, registry):
+        # Existing broker positions do not block startup. They stay untouched and
+        # unmanaged; new entries are sized from fresh available funds only.
+        # Pending open orders still refuse startup.
+        with startup_session(client, registry, allow_open_positions=True) as permit:
+            ignored = getattr(permit, "ignored_open_positions", 0)
+            if ignored:
+                print(f"WARNING: {ignored} existing open position(s) ignored. "
+                      "This bot will NOT manage, stop out, or exit them; manage them in Fyers. "
+                      "New trades use only the available funds.", flush=True)
             print("Startup reconciliation passed; local account ownership acquired.", flush=True)
             _run_engine(args, registry)
     except (RecoveryRequired, TradingAuthenticationError) as exc:

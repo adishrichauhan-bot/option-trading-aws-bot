@@ -98,8 +98,11 @@ business rules. Offline simulations must be distinguished from broker execution.
   time. It is not a safe substitute for an offline test. Friday startup/new-entry
   refusal is enforced separately; protective exits are treated separately.
 - Both execution entrypoints use account-scoped local ownership and fresh broker
-  reads. Pending orders, nonzero positions, invalid reads, unavailable ownership,
-  or a failed startup-audit write refuse readiness. The OS lock lasts for the
+  reads. Pending orders, invalid reads, unavailable ownership, or a failed
+  startup-audit write refuse readiness. Nonzero positions refuse the standalone
+  `trading.py` and `reconcile_journal.py`, but `live_trader.py` starts anyway:
+  it records `OPEN_POSITIONS_IGNORED`, warns, never manages or exits those
+  positions, and sizes new entries from fresh available funds. The OS lock lasts for the
   execution lifetime and releases on process death; a remaining filename does not
   prove ownership. Different hosts, OS homes, and manual actors are not fenced.
 - Current startup records unresolved legacy snapshot counts but does not refuse a
