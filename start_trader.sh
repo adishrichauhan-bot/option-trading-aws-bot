@@ -26,12 +26,13 @@ fi
 
 if tmux has-session -t "$SESSION" 2>/dev/null; then
     pane_cmd="$(tmux display-message -p -t "$SESSION" '#{pane_current_command}')"
-    if [ "$pane_cmd" != "bash" ]; then
+    if [ "$pane_cmd" != "bash" ] && [ "$pane_cmd" != "sh" ]; then
         stamp "tmux session '$SESSION' is busy with '$pane_cmd'; not starting the bot."
         exit 1
     fi
 else
-    tmux new-session -d -s "$SESSION" -c "$BOT_DIR"
+    # Explicit bash: cron sets SHELL=/bin/sh, which tmux would otherwise use.
+    tmux new-session -d -s "$SESSION" -c "$BOT_DIR" bash
     sleep 1
 fi
 
