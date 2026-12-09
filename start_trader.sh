@@ -12,6 +12,13 @@ SESSION="${TRADER_TMUX_SESSION:-trader}"
 BOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 stamp() { echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] $*"; }
 
+# Two overlapping runs (e.g. @reboot and the morning job) must not both start a bot.
+exec 9>"${TMPDIR:-/tmp}/start_trader_${SESSION}.lock"
+if ! flock -n 9; then
+    stamp "Another start is already in progress; nothing to do."
+    exit 0
+fi
+
 if pgrep -f "python[0-9.]* live_trader\.py" >/dev/null; then
     stamp "Bot already running; nothing to do."
     exit 0
