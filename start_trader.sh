@@ -32,11 +32,12 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
     fi
 else
     # Explicit bash: cron sets SHELL=/bin/sh, which tmux would otherwise use.
-    tmux new-session -d -s "$SESSION" -c "$BOT_DIR" bash
+    # 9>&-: the tmux server must not inherit (and hold) the start lock.
+    tmux new-session -d -s "$SESSION" -c "$BOT_DIR" bash 9>&-
     sleep 1
 fi
 
-tmux send-keys -t "$SESSION" "cd $BOT_DIR && source .venv/bin/activate && python live_trader.py" Enter
+tmux send-keys -t "$SESSION" "cd $BOT_DIR && source .venv/bin/activate && python live_trader.py" Enter 9>&-
 sleep 20
 if pgrep -f "python[0-9.]* live_trader\.py" >/dev/null; then
     stamp "Bot started in tmux session '$SESSION'."
