@@ -260,13 +260,16 @@ def run_trade(
                 {"id": order.response.get("id"), "side": order.side, "quantity": order.quantity,
                  "filled_quantity": order.applied_fill, "reason": order.reason,
                  "cancel_requested": order.cancel_requested, "status": order.status,
-                 "limit_price": order.limit_price}
+                 "limit_price": order.limit_price, "fill_price": order.fill_price,
+                 "filled_at": order.filled_at}
                 for order in trader.order_history
             ],
         }
         if registry is not None and snapshot != journal_snapshot:
+            # Reporting fields ride along with lifecycle writes; they never trigger one.
+            extras = {"mode": mode, "price_low": trader.price_low, "price_high": trader.price_high}
             try:
-                registry.update(trade_id, "CLOSED" if trader.closed else "ACTIVE", **snapshot)
+                registry.update(trade_id, "CLOSED" if trader.closed else "ACTIVE", **snapshot, **extras)
             except Exception as exc:
                 raise BrokerStateError(f"Cannot persist broker lifecycle state: {exc}") from exc
             journal_snapshot = snapshot
@@ -465,9 +468,13 @@ def _run_engine(args: argparse.Namespace, registry: TradeRegistry) -> None:
                         print(f"Ignoring control command without an active trade: {item.raw_text}")
                         continue
                     signal_text = telegram_call_to_signal(item)
-                    trade_id = registry.create(
-                        {"instrument": item.instrument_name, "message_id": item.message_id}
-                    )
+                    trade_id = registry.create({
+                        "instrument": item.instrument_name, "message_id": item.message_id,
+                        # Reporting only: the call as received, for the end-of-day report.
+                        "signal": {"trigger_range": item.trigger_range, "buy_above": item.buy_above,
+                                   "targets": item.targets, "stoploss": item.stoploss,
+                                   "message_date": item.message_date, "raw_text": item.raw_text},
+                    })
                     source_message_ids = item.source_message_ids
                     print(f"Telegram trade call accepted as {trade_id}.")
             else:

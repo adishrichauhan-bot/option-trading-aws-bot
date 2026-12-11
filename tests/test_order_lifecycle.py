@@ -86,6 +86,16 @@ class BrokerLifecycleTests(unittest.TestCase):
         self.assertEqual(self.trader.remaining_quantity, 20)
         self.assertEqual(self.client.place_order.call_count, 3)
 
+    def test_broker_fill_prices_and_price_range_are_kept_for_reporting(self):
+        self.enter(traded_price=101.2)
+        self.state("O2", 2, 50, traded_price=102.4)
+        self.trader.on_price(102)
+        self.trader.poll_orders()
+        entry, exit_ = self.trader.order_history
+        self.assertEqual((entry.fill_price, exit_.fill_price), (101.2, 102.4))
+        self.assertIsNotNone(entry.filled_at)
+        self.assertEqual((self.trader.price_low, self.trader.price_high), (100, 102))
+
     def test_t1_without_broker_fill_price_keeps_existing_stop(self):
         self.enter()
         self.trader.on_price(102)

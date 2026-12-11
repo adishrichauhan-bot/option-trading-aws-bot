@@ -203,6 +203,9 @@ class TrackedOrder:
     cancel_requested: bool = False
     status: str = "SUBMITTED"
     limit_price: float | None = None
+    # Reporting only: broker average fill price (paper: simulated) and last fill time.
+    fill_price: float | None = None
+    filled_at: str | None = None
 
 
 class FyersOrderExecutor:
@@ -541,6 +544,9 @@ class BreakoutTrader:
         self._range_next_quote_at = 0.0
         self.last_quote_at: float | None = None
         self.last_quote_price: float | None = None
+        # Reporting only: price range seen while this call was monitored.
+        self.price_low: float | None = None
+        self.price_high: float | None = None
         if not 0 < self.trailing_percent < 1 or not math.isfinite(self.trailing_atr_multiple) or self.trailing_atr_multiple <= 0:
             raise ValueError("Trailing percent must be between 0 and 100; ATR multiple must be positive")
         if not math.isfinite(self.price_tick) or self.price_tick <= 0:
@@ -592,6 +598,13 @@ class BreakoutTrader:
         if self.remaining_quantity < 0:
             raise BrokerStateError("Confirmed sells exceed confirmed buys")
         order.applied_fill = state.filled_quantity
+        if delta:
+            recorded = state.average_fill_price
+            if recorded is None and not getattr(self.executor, "live", True):
+                recorded = order.limit_price or self.last_quote_price
+            if recorded is not None:
+                order.fill_price = recorded
+            order.filled_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
         if order.side == 1:
             self.confirmed_entry_quantity += delta
             self.entered = self.confirmed_entry_quantity > 0
@@ -939,6 +952,8 @@ class BreakoutTrader:
         current_atr = self.atr.update(price, timestamp)
         self.last_quote_at = time.monotonic()
         self.last_quote_price = price
+        self.price_low = price if self.price_low is None else min(self.price_low, price)
+        self.price_high = price if self.price_high is None else max(self.price_high, price)
         if self.confirms_orders:
             try:
                 return self._on_confirmed_price(price)
